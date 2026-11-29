@@ -1,0 +1,430 @@
+"""Predictive coding inference and learning (Vanilla + Storkey-Hopfield).
+
+Bilevel optimization
+--------------------
+Inner loop (inference, weights fixed):
+    z ← z − η_infer ∂E/∂z
+
+Outer loop (learning, states fixed at z*):
+    Linear layers  — Optax AdamW on ∂E/∂θ from local prediction errors
+    Hopfield W     — classical Storkey rule on the converged Hopfield latent
+
+Energy
+------
+Hidden Linear nodes use Gaussian energy E = ½‖z − μ‖² with μ = σ(z_prev W + b).
+The classifier uses cross-entropy between the clamped one-hot target and
+softmax(z_prev W + b). The Storkey node adds s · E_hop on top of its PC term.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Tuple
+
+import jax
+import jax.numpy as jnp
+import optax
+
+from src.models import STORKEY_LR
+from src.storkey import (
+    hopfield_energy,
+    hopfield_prediction,
+    storkey_update,
+)
+
+
+def sigmoid(x: jnp.ndarray) -> jnp.ndarray:
+    return jax.nn.sigmoid(x)
+
+
+def softmax(x: jnp.ndarray) -> jnp.ndarray:
+    return jax.nn.softmax(x, axis=-1)
+
+
+def gaussian_energy(z: jnp.ndarray, mu: jnp.ndarray) -> jnp.ndarray:
+    return 0.5 * jnp.sum((z - mu) ** 2, axis=-1)
+
+
+def cross_entropy_energy(target: jnp.ndarray, logits: jnp.ndarray) -> jnp.ndarray:
+    log_probs = jax.nn.log_softmax(logits, axis=-1)
+    return -jnp.sum(target * log_probs, axis=-1)
+
+
+def predict_linear(
+    z_prev: jnp.ndarray,
+    layer: Dict[str, jnp.ndarray],
+    *,
+    activation: str,
+) -> jnp.ndarray:
+    pre = z_prev @ layer["w"] + layer["b"]
+    if activation == "sigmoid":
+        return sigmoid(pre)
+    if activation == "softmax":
+        return softmax(pre)
+    if activation == "linear":
+        return pre
+    raise ValueError(activation)
+
+
+def vanilla_energy(
+    zs: Tuple[jnp.ndarray, ...],
+    layers: List[Dict[str, jnp.ndarray]],
+    y_onehot: Optional[jnp.ndarray],
+    *,
+    output_clamped: bool,
+) -> jnp.ndarray:
+    mu1 = predict_linear(zs[0], layers[0], activation="sigmoid")
+    mu2 = predict_linear(zs[1], layers[1], activation="sigmoid")
+    logits = zs[2] @ layers[2]["w"] + layers[2]["b"]
+    e1 = gaussian_energy(zs[1], mu1)
+    e2 = gaussian_energy(zs[2], mu2)
+    if output_clamped:
+        e3 = cross_entropy_energy(y_onehot, logits)
+    else:
+        e3 = gaussian_energy(zs[3], softmax(logits))
+    return e1 + e2 + e3
+
+
+def storkey_energy(
+    zs: Tuple[jnp.ndarray, ...],
+    layers: List[Dict[str, jnp.ndarray]],
+    w_hop: jnp.ndarray,
+    strength: jnp.ndarray,
+    y_onehot: Optional[jnp.ndarray],
+    *,
+    output_clamped: bool,
+) -> jnp.ndarray:
+    mu1 = predict_linear(zs[0], layers[0], activation="sigmoid")
+    mu2 = predict_linear(zs[1], layers[1], activation="sigmoid")
+    mu_h = hopfield_prediction(zs[2], w_hop, strength)
+    logits = zs[3] @ layers[2]["w"] + layers[2]["b"]
+    e1 = gaussian_energy(zs[1], mu1)
+    e2 = gaussian_energy(zs[2], mu2)
+    e_pc_h = gaussian_energy(zs[3], mu_h)
+    e_hop = strength * hopfield_energy(zs[3], w_hop)
+    if output_clamped:
+        e_out = cross_entropy_energy(y_onehot, logits)
+    else:
+        e_out = gaussian_energy(zs[4], softmax(logits))
+    return e1 + e2 + e_pc_h + e_hop + e_out
+
+
+def _init_vanilla_states(
+    x: jnp.ndarray,
+    y_onehot: Optional[jnp.ndarray],
+    layers: List[Dict[str, jnp.ndarray]],
+    *,
+    output_clamped: bool,
+) -> Tuple[jnp.ndarray, ...]:
+    z1 = predict_linear(x, layers[0], activation="sigmoid")
+    z2 = predict_linear(z1, layers[1], activation="sigmoid")
+    z3 = y_onehot if output_clamped else softmax(z2 @ layers[2]["w"] + layers[2]["b"])
+    return (x, z1, z2, z3)
+
+
+def _init_storkey_states(
+    x: jnp.ndarray,
+    y_onehot: Optional[jnp.ndarray],
+    layers: List[Dict[str, jnp.ndarray]],
+    w_hop: jnp.ndarray,
+    strength: jnp.ndarray,
+    *,
+    output_clamped: bool,
+) -> Tuple[jnp.ndarray, ...]:
+    z1 = predict_linear(x, layers[0], activation="sigmoid")
+    z2 = predict_linear(z1, layers[1], activation="sigmoid")
+    z_h = hopfield_prediction(z2, w_hop, strength)
+    z_out = (
+        y_onehot
+        if output_clamped
+        else softmax(z_h @ layers[2]["w"] + layers[2]["b"])
+    )
+    return (x, z1, z2, z_h, z_out)
+
+
+def infer_vanilla(
+    x: jnp.ndarray,
+    y_onehot: Optional[jnp.ndarray],
+    layers: List[Dict[str, jnp.ndarray]],
+    *,
+    infer_steps: int = 20,
+    eta_infer: float = 0.05,
+    output_clamped: bool = True,
+) -> Tuple[Tuple[jnp.ndarray, ...], jnp.ndarray]:
+    zs0 = _init_vanilla_states(x, y_onehot, layers, output_clamped=output_clamped)
+
+    def energy_of(z1, z2, z3):
+        return jnp.mean(
+            vanilla_energy((x, z1, z2, z3), layers, y_onehot, output_clamped=output_clamped)
+        )
+
+    def step(carry, _):
+        z1, z2, z3 = carry
+        if output_clamped:
+            e, (g1, g2) = jax.value_and_grad(energy_of, argnums=(0, 1))(z1, z2, z3)
+            z1 = z1 - eta_infer * g1
+            z2 = z2 - eta_infer * g2
+        else:
+            e, (g1, g2, g3) = jax.value_and_grad(energy_of, argnums=(0, 1, 2))(z1, z2, z3)
+            z1 = z1 - eta_infer * g1
+            z2 = z2 - eta_infer * g2
+            z3 = z3 - eta_infer * g3
+        return (z1, z2, z3), e
+
+    (z1, z2, z3), energy_trace = jax.lax.scan(
+        step, (zs0[1], zs0[2], zs0[3]), None, length=infer_steps
+    )
+    return (x, z1, z2, z3), energy_trace
+
+
+def infer_storkey(
+    x: jnp.ndarray,
+    y_onehot: Optional[jnp.ndarray],
+    layers: List[Dict[str, jnp.ndarray]],
+    w_hop: jnp.ndarray,
+    strength: jnp.ndarray,
+    *,
+    infer_steps: int = 20,
+    eta_infer: float = 0.05,
+    output_clamped: bool = True,
+) -> Tuple[Tuple[jnp.ndarray, ...], jnp.ndarray]:
+    zs0 = _init_storkey_states(
+        x, y_onehot, layers, w_hop, strength, output_clamped=output_clamped
+    )
+
+    def energy_of(z1, z2, zh, zout):
+        return jnp.mean(
+            storkey_energy(
+                (x, z1, z2, zh, zout),
+                layers,
+                w_hop,
+                strength,
+                y_onehot,
+                output_clamped=output_clamped,
+            )
+        )
+
+    def step(carry, _):
+        z1, z2, zh, zout = carry
+        if output_clamped:
+            e, (g1, g2, gh) = jax.value_and_grad(energy_of, argnums=(0, 1, 2))(
+                z1, z2, zh, zout
+            )
+            z1 = z1 - eta_infer * g1
+            z2 = z2 - eta_infer * g2
+            zh = zh - eta_infer * gh
+        else:
+            e, (g1, g2, gh, go) = jax.value_and_grad(energy_of, argnums=(0, 1, 2, 3))(
+                z1, z2, zh, zout
+            )
+            z1 = z1 - eta_infer * g1
+            z2 = z2 - eta_infer * g2
+            zh = zh - eta_infer * gh
+            zout = zout - eta_infer * go
+        return (z1, z2, zh, zout), e
+
+    (z1, z2, zh, zout), energy_trace = jax.lax.scan(
+        step, (zs0[1], zs0[2], zs0[3], zs0[4]), None, length=infer_steps
+    )
+    return (x, z1, z2, zh, zout), energy_trace
+
+
+def vanilla_weight_loss(layers, zs, y_onehot):
+    return jnp.mean(vanilla_energy(zs, layers, y_onehot, output_clamped=True))
+
+
+def storkey_weight_loss(layers, zs, w_hop, strength, y_onehot):
+    w_const = jax.lax.stop_gradient(w_hop)
+    return jnp.mean(
+        storkey_energy(zs, layers, w_const, strength, y_onehot, output_clamped=True)
+    )
+
+
+def make_optimizer(lr: float = 1e-3, weight_decay: float = 0.1):
+    return optax.adamw(learning_rate=lr, weight_decay=weight_decay)
+
+
+def train_step_vanilla(
+    layers: List[Dict[str, jnp.ndarray]],
+    opt_state: optax.OptState,
+    x: jnp.ndarray,
+    y_onehot: jnp.ndarray,
+    optimizer: optax.GradientTransformation,
+    *,
+    infer_steps: int,
+    eta_infer: float,
+):
+    zs, e_trace = infer_vanilla(
+        x, y_onehot, layers, infer_steps=infer_steps, eta_infer=eta_infer, output_clamped=True
+    )
+    loss, grads = jax.value_and_grad(vanilla_weight_loss)(layers, zs, y_onehot)
+    updates, opt_state = optimizer.update(grads, opt_state, layers)
+    layers = optax.apply_updates(layers, updates)
+    logits = zs[2] @ layers[2]["w"] + layers[2]["b"]
+    preds = jnp.argmax(softmax(logits), axis=-1)
+    targets = jnp.argmax(y_onehot, axis=-1)
+    acc = jnp.mean((preds == targets).astype(jnp.float32))
+    metrics = {
+        "loss": loss,
+        "acc": acc,
+        "energy_init": e_trace[0],
+        "energy_final": e_trace[-1],
+        "energy_reduction": e_trace[0] - e_trace[-1],
+    }
+    return layers, opt_state, metrics
+
+
+def train_step_storkey(
+    layers: List[Dict[str, jnp.ndarray]],
+    w_hop: jnp.ndarray,
+    strength: jnp.ndarray,
+    opt_state: optax.OptState,
+    x: jnp.ndarray,
+    y_onehot: jnp.ndarray,
+    optimizer: optax.GradientTransformation,
+    *,
+    infer_steps: int,
+    eta_infer: float,
+    storkey_lr: float,
+):
+    zs, e_trace = infer_storkey(
+        x,
+        y_onehot,
+        layers,
+        w_hop,
+        strength,
+        infer_steps=infer_steps,
+        eta_infer=eta_infer,
+        output_clamped=True,
+    )
+
+    def loss_fn(lyrs):
+        return storkey_weight_loss(lyrs, zs, w_hop, strength, y_onehot)
+
+    loss, grads = jax.value_and_grad(loss_fn)(layers)
+    updates, opt_state = optimizer.update(grads, opt_state, layers)
+    layers = optax.apply_updates(layers, updates)
+    w_new = storkey_update(w_hop, zs[3], learning_rate=storkey_lr)
+
+    logits = zs[3] @ layers[2]["w"] + layers[2]["b"]
+    preds = jnp.argmax(softmax(logits), axis=-1)
+    targets = jnp.argmax(y_onehot, axis=-1)
+    acc = jnp.mean((preds == targets).astype(jnp.float32))
+    hop_e = jnp.mean(hopfield_energy(zs[3], w_new) * strength)
+    metrics = {
+        "loss": loss,
+        "acc": acc,
+        "energy_init": e_trace[0],
+        "energy_final": e_trace[-1],
+        "energy_reduction": e_trace[0] - e_trace[-1],
+        "hopfield_energy": hop_e,
+    }
+    return layers, w_new, opt_state, metrics
+
+
+def predict_vanilla(layers, x, *, infer_steps: int, eta_infer: float):
+    zs, e_trace = infer_vanilla(
+        x, None, layers, infer_steps=infer_steps, eta_infer=eta_infer, output_clamped=False
+    )
+    logits = zs[2] @ layers[2]["w"] + layers[2]["b"]
+    return logits, softmax(logits), zs, e_trace
+
+
+def predict_storkey(layers, w_hop, strength, x, *, infer_steps: int, eta_infer: float):
+    zs, e_trace = infer_storkey(
+        x,
+        None,
+        layers,
+        w_hop,
+        strength,
+        infer_steps=infer_steps,
+        eta_infer=eta_infer,
+        output_clamped=False,
+    )
+    logits = zs[3] @ layers[2]["w"] + layers[2]["b"]
+    return logits, softmax(logits), zs, e_trace
+
+
+def build_jitted(
+    infer_steps: int,
+    eta_infer: float,
+    storkey_lr: float = STORKEY_LR,
+    lr: float = 1e-3,
+    weight_decay: float = 0.1,
+):
+    """JIT-compiled train/predict closures for a fixed inference schedule."""
+    optimizer = make_optimizer(lr=lr, weight_decay=weight_decay)
+
+    @jax.jit
+    def train_vanilla(layers, opt_state, x, y):
+        return train_step_vanilla(
+            layers, opt_state, x, y, optimizer, infer_steps=infer_steps, eta_infer=eta_infer
+        )
+
+    @jax.jit
+    def train_storkey(layers, w_hop, strength, opt_state, x, y):
+        return train_step_storkey(
+            layers,
+            w_hop,
+            strength,
+            opt_state,
+            x,
+            y,
+            optimizer,
+            infer_steps=infer_steps,
+            eta_infer=eta_infer,
+            storkey_lr=storkey_lr,
+        )
+
+    @jax.jit
+    def pred_vanilla(layers, x):
+        return predict_vanilla(layers, x, infer_steps=infer_steps, eta_infer=eta_infer)
+
+    @jax.jit
+    def pred_storkey(layers, w_hop, strength, x):
+        return predict_storkey(
+            layers, w_hop, strength, x, infer_steps=infer_steps, eta_infer=eta_infer
+        )
+
+    @jax.jit
+    def energy_vanilla(layers, x, y_oh):
+        _, e_trace = infer_vanilla(
+            x, y_oh, layers, infer_steps=infer_steps, eta_infer=eta_infer, output_clamped=True
+        )
+        return e_trace
+
+    @jax.jit
+    def energy_storkey(layers, w_hop, strength, x, y_oh):
+        _, e_trace = infer_storkey(
+            x,
+            y_oh,
+            layers,
+            w_hop,
+            strength,
+            infer_steps=infer_steps,
+            eta_infer=eta_infer,
+            output_clamped=True,
+        )
+        return e_trace
+
+    return {
+        "optimizer": optimizer,
+        "train_vanilla": train_vanilla,
+        "train_storkey": train_storkey,
+        "predict_vanilla": pred_vanilla,
+        "predict_storkey": pred_storkey,
+        "energy_vanilla": energy_vanilla,
+        "energy_storkey": energy_storkey,
+    }
+
+
+def pack_storkey(layers, w_hop, strength) -> Dict[str, Any]:
+    return {
+        "type": "storkey",
+        "layers": layers,
+        "hopfield": {"w": w_hop},
+        "strength": strength,
+    }
+
+
+def pack_vanilla(layers) -> Dict[str, Any]:
+    return {"type": "vanilla", "layers": layers}

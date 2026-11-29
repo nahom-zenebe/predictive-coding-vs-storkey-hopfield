@@ -1,0 +1,21 @@
+{
+  "dataset": "MNIST",
+  "dims": "784\u2192256\u2192128\u219210 (+ StorkeyHopfield(128) for model B)",
+  "activation_hidden": "sigmoid (Linear); tanh (Hopfield)",
+  "optimizer": "AdamW",
+  "lr": 0.001,
+  "weight_decay": 0.1,
+  "batch_size": 200,
+  "epochs": 20,
+  "infer_steps": 20,
+  "eta_infer": 0.05,
+  "hopfield_strength": 2.0,
+  "storkey_lr": 0.05,
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "quick": false,
+  "note_storkey": "Hopfield uses fixed strength s=2.0 and classical Storkey updates (lr=0.05) instead of AdamW on W; Linear layers share AdamW settings with Vanilla PC."
+}
