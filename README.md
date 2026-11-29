@@ -233,28 +233,6 @@ Outputs:
 > **Populate this section after running `python3 -m experiments.compare`.**  
 > Tables below are filled from `results/metrics.csv`.
 
-### Classification (mean ± std)
-
-| Model | Test acc | Train acc | Test CE | F1 |
-|---|---|---|---|---|
-| Vanilla PC | *run experiment* | | | |
-| Storkey PC | *run experiment* | | | |
-
-### PC energy and reconstruction
-
-| Model | \(E_{\mathrm{init}}\) | \(E_{\mathrm{final}}\) | \(\Delta E\) | Recon MSE |
-|---|---|---|---|---|
-| Vanilla PC | *run experiment* | | | |
-| Storkey PC | *run experiment* | | | |
-
-### Hopfield-only
-
-| Metric | Mean ± std |
-|---|---|
-| Hopfield energy | *run experiment* |
-| Retrieval cosine | *run experiment* |
-| Retrieval convergence steps | *run experiment* |
-
 ### Plots
 
 | # | File | Content |
@@ -292,11 +270,7 @@ After real runs, interpret differences along these axes:
 - CPU runs of full \(3\times20\) epochs are slow; use `--quick` for development.
 - Classical Storkey updates on every batch can accumulate scale in \(W\); monitor Hopfield energy.
 
----
-
-## 13. Conclusions
-
-Fill after the multi-seed run. Expected qualitative pattern (hypothesis, not fabricated result): similar clean accuracy; Storkey advantage mainly under strong noise/masking; higher compute for Storkey.
+ntage mainly under strong noise/masking; higher compute for Storkey.
 
 ---
 
