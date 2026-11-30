@@ -36,6 +36,7 @@ def collect_predictions(
     batch_size: int = 200,
     *,
     clamped_energy_fn=None,
+    replace_layer: bool = False,
 ) -> Dict[str, Any]:
     """Run batched evaluation; return arrays and PC energy statistics.
 
@@ -57,6 +58,8 @@ def collect_predictions(
     y_oh_all = []
     process = psutil.Process()
     peak_rss = process.memory_info().rss
+
+    h_idx = 2 if replace_layer else 3
 
     for xb, yb in iterate_batches(x, y, batch_size, shuffle=False):
         y_oh = one_hot(yb)
@@ -94,7 +97,7 @@ def collect_predictions(
         if model_type == "storkey":
             w = params["hopfield"]["w"]
             s = float(params["strength"])
-            hop_energies.append(float(jnp.mean(hopfield_energy(zs[3], w) * s)))
+            hop_energies.append(float(jnp.mean(hopfield_energy(zs[h_idx], w) * s)))
 
     y_true = np.asarray(y)
     y_pred = np.concatenate(all_preds)
@@ -135,17 +138,25 @@ def hopfield_retrieval_metrics(
     n_samples: int = 512,
     key: jax.Array,
     steps: int = 20,
+    replace_layer: bool = False,
 ) -> Dict[str, float]:
     """Associative retrieval metrics specific to the Storkey model."""
     w = prepare_weights(params["hopfield"]["w"])
     strength = float(params["strength"])
     idx = jax.random.choice(key, x.shape[0], shape=(min(n_samples, x.shape[0]),), replace=False)
     probes = x[idx]
-    # Project pixels into Hopfield space via first two Linear layers (no PC loop)
+    # Project pixels into Hopfield space via Linear layers (no PC loop)
     z1 = jax.nn.sigmoid(probes @ params["layers"][0]["w"] + params["layers"][0]["b"])
-    z2 = jax.nn.sigmoid(z1 @ params["layers"][1]["w"] + params["layers"][1]["b"])
-    retrieved, e_trace = retrieve(z2, w, strength=strength, steps=steps)
-    cos = float(retrieval_cosine(z2, retrieved))
+    if replace_layer:
+        # 784 → Linear(128) → StorkeyHopfield(128) → Linear(10)
+        # layers[1] is the classifier (128→10), skip it; use z1 (128-d) directly
+        z_hop = z1
+    else:
+        # 784 → Linear(256) → Linear(128) → StorkeyHopfield(128) → Linear(10)
+        z2 = jax.nn.sigmoid(z1 @ params["layers"][1]["w"] + params["layers"][1]["b"])
+        z_hop = z2
+    retrieved, e_trace = retrieve(z_hop, w, strength=strength, steps=steps)
+    cos = float(retrieval_cosine(z_hop, retrieved))
     # Convergence: first step where |ΔE| < 1e-4
     e = np.asarray(e_trace)
     deltas = np.abs(np.diff(e, prepend=e[0]))
@@ -169,6 +180,7 @@ def robustness_eval(
     noise_levels: Sequence[float] = (0.0, 0.1, 0.3, 0.5, 1.0),
     mask_levels: Sequence[float] = (0.0, 0.1, 0.3, 0.5),
     batch_size: int = 200,
+    replace_layer: bool = False,
 ) -> Dict[str, Dict[float, Dict[str, float]]]:
     """Accuracy + reconstruction MSE under Gaussian noise and pixel masking."""
     results: Dict[str, Dict[float, Dict[str, float]]] = {"noise": {}, "mask": {}}
@@ -176,7 +188,10 @@ def robustness_eval(
 
     for i, std in enumerate(noise_levels):
         x_c = add_gaussian_noise(x_test, std, keys[i])
-        m = collect_predictions(model_type, params, x_c, y_test, predict_fn, batch_size)
+        m = collect_predictions(
+            model_type, params, x_c, y_test, predict_fn, batch_size,
+            replace_layer=replace_layer,
+        )
         results["noise"][float(std)] = {
             "accuracy": m["accuracy"],
             "reconstruction_mse": m["reconstruction_mse"],
@@ -185,7 +200,10 @@ def robustness_eval(
 
     for j, frac in enumerate(mask_levels):
         x_c = mask_pixels(x_test, frac, keys[len(noise_levels) + j])
-        m = collect_predictions(model_type, params, x_c, y_test, predict_fn, batch_size)
+        m = collect_predictions(
+            model_type, params, x_c, y_test, predict_fn, batch_size,
+            replace_layer=replace_layer,
+        )
         results["mask"][float(frac)] = {
             "accuracy": m["accuracy"],
             "reconstruction_mse": m["reconstruction_mse"],

@@ -6,7 +6,7 @@
   "lr": 0.001,
   "weight_decay": 0.1,
   "batch_size": 200,
-  "epochs": 20,
+  "epochs": 30,
   "infer_steps": 20,
   "eta_infer": 0.05,
   "hopfield_strength": 2.0,
@@ -17,5 +17,5 @@
     2
   ],
   "quick": false,
-  "note_storkey": "Hopfield uses fixed strength s=2.0 and classical Storkey updates (lr=0.05) instead of AdamW on W; Linear layers share AdamW settings with Vanilla PC."
+  "note_storkey": "Hopfield uses fixed strength s and classical Storkey updates (lr=storkey_lr) instead of AdamW on W; Linear layers share AdamW settings with Vanilla PC. After each Storkey update, W is symmetrized and spectrally clipped: eigenvalues in the degenerate (0, 1) interval \u2014 where E_hop = (1/2D) z^T (W^2 - W) z has negative curvature since per-mode factor is \u03bb(\u03bb - 1) < 0 \u2014 are set to 1.0 (stability boundary) instead of 0.0. Optional AdamW-style weight decay on W via --w-weight-decay."
 }

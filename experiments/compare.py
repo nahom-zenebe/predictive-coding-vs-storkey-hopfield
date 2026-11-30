@@ -64,14 +64,32 @@ DEFAULT_SEEDS = (0, 1, 2)
 
 def parse_args():
     p = argparse.ArgumentParser(description="Vanilla PC vs Storkey-Hopfield PC")
-    p.add_argument("--epochs", type=int, default=20)
+    p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--batch-size", type=int, default=200)
     p.add_argument("--infer-steps", type=int, default=20)
     p.add_argument("--eta-infer", type=float, default=0.05)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.1)
     p.add_argument("--hopfield-strength", type=float, default=HOPFIELD_STRENGTH)
+    p.add_argument(
+        "--sweep-strengths",
+        type=float,
+        nargs="+",
+        help="If set, run a sweep over these hopfield-strength values (overrides --hopfield-strength).",
+    )
     p.add_argument("--storkey-lr", type=float, default=STORKEY_LR)
+    p.add_argument(
+        "--w-weight-decay",
+        type=float,
+        default=1e-2,
+        help="AdamW-style weight decay applied to the Storkey memory matrix W (default: 1e-2).",
+    )
+    p.add_argument(
+        "--storkey-replace-layer",
+        action="store_true",
+        help="StorkeyHopfield REPLACES the middle Linear layer (784→Linear(128)→StorkeyHopfield(128)→Linear(10)) "
+        "instead of being an extra node (784→Linear(256)→Linear(128)→StorkeyHopfield(128)→Linear(10)).",
+    )
     p.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
     p.add_argument("--quick", action="store_true", help="Tiny subset for smoke tests")
     p.add_argument("--out-dir", type=str, default=str(ROOT / "results"))
@@ -113,7 +131,7 @@ def train_vanilla(fns, layers, x_train, y_train, epochs, batch_size, seed):
     return layers, history
 
 
-def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_size, seed):
+def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_size, seed, lr, w_weight_decay):
     opt = fns["optimizer"]
     opt_state = opt.init(layers)
     history = {
@@ -121,6 +139,11 @@ def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_
         "train_loss": [],
         "epoch_time": [],
         "hopfield_energy": [],
+        "w_norm": [],
+        "w_eig_min": [],
+        "w_eig_max": [],
+        "w_eig_degenerate_frac": [],
+        "zs3_var": [],
     }
     key = jax.random.PRNGKey(seed + 10_000)
 
@@ -128,6 +151,7 @@ def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_
         key, sk = jax.random.split(key)
         t0 = time.perf_counter()
         accs, losses, hops = [], [], []
+        w_norms, eig_mins, eig_maxs, deg_fracs, zs3_vars = [], [], [], [], []
         for xb, yb in iterate_batches(x_train, y_train, batch_size, shuffle=True, key=sk):
             y_oh = one_hot(yb)
             layers, w_hop, opt_state, m = fns["train_storkey"](
@@ -136,19 +160,30 @@ def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_
             accs.append(float(m["acc"]))
             losses.append(float(m["loss"]))
             hops.append(float(m["hopfield_energy"]))
+            w_norms.append(float(m["w_norm"]))
+            eig_mins.append(float(m["w_eig_min"]))
+            eig_maxs.append(float(m["w_eig_max"]))
+            deg_fracs.append(float(m["w_eig_degenerate_frac"]))
+            zs3_vars.append(float(m["zs3_var"]))
         history["train_acc"].append(float(np.mean(accs)))
         history["train_loss"].append(float(np.mean(losses)))
         history["hopfield_energy"].append(float(np.mean(hops)))
+        history["w_norm"].append(float(np.mean(w_norms)))
+        history["w_eig_min"].append(float(np.mean(eig_mins)))
+        history["w_eig_max"].append(float(np.mean(eig_maxs)))
+        history["w_eig_degenerate_frac"].append(float(np.mean(deg_fracs)))
+        history["zs3_var"].append(float(np.mean(zs3_vars)))
         history["epoch_time"].append(time.perf_counter() - t0)
         print(
             f"  [storkey] epoch {epoch+1:02d}/{epochs} "
             f"acc={history['train_acc'][-1]:.4f} loss={history['train_loss'][-1]:.4f} "
-            f"E_hop={history['hopfield_energy'][-1]:.4f} ({history['epoch_time'][-1]:.1f}s)"
+            f"E_hop={history['hopfield_energy'][-1]:.4f} "
+            f"({history['epoch_time'][-1]:.1f}s)"
         )
     return layers, w_hop, history
 
 
-def eval_model(model_type, params, x, y, predict_fn, batch_size, clamped_energy_fn=None):
+def eval_model(model_type, params, x, y, predict_fn, batch_size, clamped_energy_fn=None, replace_layer=False):
     return collect_predictions(
         model_type,
         params,
@@ -157,6 +192,7 @@ def eval_model(model_type, params, x, y, predict_fn, batch_size, clamped_energy_
         predict_fn,
         batch_size,
         clamped_energy_fn=clamped_energy_fn,
+        replace_layer=replace_layer,
     )
 
 
@@ -205,7 +241,7 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     v_etrace = np.asarray(energy_v(v_pack, x_test[: args.batch_size], y_batch))
 
     # --- Storkey ---
-    s_params = init_storkey_params(k_s, strength=args.hopfield_strength)
+    s_params = init_storkey_params(k_s, strength=args.hopfield_strength, replace_layer=args.storkey_replace_layer)
     strength = s_params["strength"]
     t0 = time.perf_counter()
     s_layers, w_hop, s_hist = train_storkey(
@@ -218,10 +254,16 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
         args.epochs,
         args.batch_size,
         seed,
+        lr=args.lr,
+        w_weight_decay=args.w_weight_decay,
     )
     s_train_time = time.perf_counter() - t0
     s_pack = pack_storkey(s_layers, w_hop, strength)
 
+    # --- Post-training diagnostic: full W spectrum --------------------------
+    _EPS = 1e-6
+    eigvals = np.asarray(jnp.linalg.eigvalsh(w_hop))
+    degenerate = eigvals[(eigvals > _EPS) & (eigvals < 1.0 - _EPS)]
     def pred_s(params, xb):
         return fns["predict_storkey"](
             params["layers"], params["hopfield"]["w"], params["strength"], xb
@@ -234,7 +276,8 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
 
     t0 = time.perf_counter()
     s_test_m = eval_model(
-        "storkey", s_pack, x_test, y_test, pred_s, args.batch_size, energy_s
+        "storkey", s_pack, x_test, y_test, pred_s, args.batch_size, energy_s,
+        replace_layer=args.storkey_replace_layer,
     )
     s_train_m = {
         "accuracy": s_hist["train_acc"][-1],
@@ -249,6 +292,11 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
         "inference_time_s": float("nan"),
         "peak_rss_mb": s_test_m["peak_rss_mb"],
         "hopfield_energy": s_hist["hopfield_energy"][-1],
+        "w_norm": s_hist["w_norm"][-1],
+        "w_eig_min": s_hist["w_eig_min"][-1],
+        "w_eig_max": s_hist["w_eig_max"][-1],
+        "w_eig_degenerate_frac": s_hist["w_eig_degenerate_frac"][-1],
+        "zs3_var": s_hist["zs3_var"][-1],
     }
     s_eval_time = time.perf_counter() - t0
     s_hist["test_acc"] = [s_test_m["accuracy"]] * args.epochs
@@ -257,13 +305,17 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
 
     # Hopfield retrieval metrics
     retr = hopfield_retrieval_metrics(
-        s_pack, x_test, n_samples=256 if args.quick else 512, key=jax.random.PRNGKey(seed + 99)
+        s_pack, x_test, n_samples=256 if args.quick else 512, key=jax.random.PRNGKey(seed + 99),
+        replace_layer=args.storkey_replace_layer,
     )
 
     # Robustness
     rob_key = jax.random.PRNGKey(seed + 123)
     v_rob = robustness_eval("vanilla", v_pack, x_test, y_test, pred_v, rob_key, batch_size=args.batch_size)
-    s_rob = robustness_eval("storkey", s_pack, x_test, y_test, pred_s, rob_key, batch_size=args.batch_size)
+    s_rob = robustness_eval(
+        "storkey", s_pack, x_test, y_test, pred_s, rob_key, batch_size=args.batch_size,
+        replace_layer=args.storkey_replace_layer,
+    )
 
     # Reconstruction panel (noise σ=0.5)
     ck = jax.random.PRNGKey(seed + 7)
@@ -364,6 +416,10 @@ def flatten_seed_metrics(seed_result: Dict[str, Any]) -> Dict[str, float]:
     row["storkey_retrieval_convergence_steps"] = retr["retrieval_convergence_steps"]
     if "hopfield_energy" in seed_result["storkey"]["test_metrics"]:
         row["storkey_hopfield_energy"] = seed_result["storkey"]["test_metrics"]["hopfield_energy"]
+    tr = seed_result["storkey"]["train_metrics"]
+    for key in ("w_norm", "w_eig_min", "w_eig_max", "w_eig_degenerate_frac", "zs3_var"):
+        if key in tr:
+            row[f"storkey_{key}"] = tr[key]
     return row
 
 
@@ -407,6 +463,7 @@ def main():
         f"Config: epochs={args.epochs} batch={args.batch_size} "
         f"infer_steps={args.infer_steps} eta_infer={args.eta_infer} "
         f"hopfield_s={args.hopfield_strength} storkey_lr={args.storkey_lr} "
+        f"w_weight_decay={args.w_weight_decay} replace_layer={args.storkey_replace_layer} "
         f"seeds={args.seeds}"
     )
 
@@ -416,6 +473,8 @@ def main():
         storkey_lr=args.storkey_lr,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        w_weight_decay=args.w_weight_decay,
+        replace_layer=args.storkey_replace_layer,
     )
 
     seed_results = []
@@ -476,9 +535,14 @@ def main():
                 "seeds": args.seeds,
                 "quick": args.quick,
                 "note_storkey": (
-                    "Hopfield uses fixed strength s=2.0 and classical Storkey "
-                    "updates (lr=0.05) instead of AdamW on W; Linear layers share "
-                    "AdamW settings with Vanilla PC."
+                    "Hopfield uses fixed strength s and classical Storkey updates "
+                    "(lr=storkey_lr) instead of AdamW on W; Linear layers share AdamW "
+                    "settings with Vanilla PC. After each Storkey update, W is "
+                    "symmetrized and spectrally clipped: eigenvalues in the degenerate "
+                    "(0, 1) interval — where E_hop = (1/2D) z^T (W^2 - W) z has negative "
+                    "curvature since per-mode factor is λ(λ - 1) < 0 — are set to 1.0 "
+                    "(stability boundary) instead of 0.0. "
+                    "Optional AdamW-style weight decay on W via --w-weight-decay."
                 ),
             },
             f,

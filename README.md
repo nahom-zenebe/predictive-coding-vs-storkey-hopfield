@@ -93,6 +93,8 @@ At \(s=0\), \(\mu=\tanh(\mathrm{probe})\) (pass-through). Larger \(s\) emphasize
 | Hopfield activation | \(\tanh\) | Bipolar-friendly attractor geometry |
 | \(W\) learning | Storkey rule, lr \(=0.05\) | Mathematical Storkey update, not AdamW |
 | Linear layers | AdamW \(10^{-3}\), wd \(0.1\) | Same as Vanilla PC |
+| \(W\) weight decay | \(10^{-2}\) | Stronger decay to control Hopfield weight scale |
+| Spectral clipping | eigenvalues in \((0,1)\) clipped to \(1.0\) | Was clipped to \(0.0\); keeps latent manifold stable |
 
 ---
 
@@ -112,9 +114,19 @@ pixels(784) → Linear(256, σ) → Linear(128, σ)
             → Linear(10, softmax+CE)
 ```
 
-### Design decision: Hopfield does **not** replace a Linear layer
+### Model B′ — Storkey-Hopfield PC (replace_layer mode)
 
-Storkey memory uses a **square** \(W \in \mathbb{R}^{D\times D}\) (width-preserving). It cannot implement \(784\to256\) or \(256\to128\). Those projections remain Linear. The Hopfield node is inserted **after** the 128-d representation as an associative memory on that latent manifold: PC inference still settles all free latents; Storkey updates store the converged Hopfield state.
+```
+pixels(784) → Linear(128) → StorkeyHopfield(128) → Linear(10)
+```
+
+With `--storkey-replace-layer`, the Hopfield node replaces the middle Linear layer instead of being inserted after it. The Hopfield weight \(W\) is square \(128\times128\), so input and output widths must match. This mode is optional; the default Model B inserts the Hopfield node **after** the Linear(128) layer.
+
+### Design decision: Hopfield does **not** replace a Linear layer by default
+
+Storkey memory uses a **square** \(W \in \mathbb{R}^{D\times D}\) (width-preserving). It cannot implement \(784\to256\) or \(256\to128\). Those projections remain Linear. By default the Hopfield node is inserted **after** the 128-d representation as an associative memory on that latent manifold: PC inference still settles all free latents; Storkey updates store the converged Hopfield state.
+
+With `--storkey-replace-layer`, `replace_layer` mode is optional: the Hopfield node replaces the middle Linear layer (`Linear(128) → StorkeyHopfield(128)`), which is valid because input and output widths match at 128.
 
 Architecture diagrams are written to `results/plots/01_architecture_diagrams.png` when you run the experiment.
 
@@ -178,8 +190,11 @@ Covers Storkey vs Hebbian, energy-gradient consistency, inference energy reducti
 ## 8. Experiments
 
 ```bash
-# Full study: 3 seeds × 20 epochs × full MNIST
+# Full study: 3 seeds × 30 epochs × full MNIST
 python3 -m experiments.compare
+
+# Sweep Storkey hopfield strengths
+python3 -m experiments.compare --storkey-replace-layer --sweep-strengths 0.5,1.0,2.0,4.0 --w-weight-decay 1e-2
 
 # Smoke run (1k train / 500 test, 2 epochs)
 python3 -m experiments.compare --quick
@@ -204,7 +219,7 @@ Outputs:
 | Learning rate | \(0.001\) |
 | Weight decay | \(0.1\) |
 | Batch size | \(200\) |
-| Epochs | \(20\) |
+| Epochs | \(30\) |
 | Inference steps | \(20\) |
 | \(\eta_{\mathrm{infer}}\) | \(0.05\) |
 | Seeds | \(0,1,2\) |
@@ -219,6 +234,7 @@ Outputs:
 | Predictive coding | energy init/final/reduction, recon MSE, inference time | Both |
 | Hopfield memory | Hopfield energy, retrieval cosine, retrieval convergence steps | Storkey only |
 | Compute | train s/epoch, total train, eval time, peak RSS | Both |
+| W diagnostics | ‖W‖, eig_min/max, deg_frac(0,1), zs3_var | Storkey only |
 
 ### Robustness
 
@@ -230,15 +246,14 @@ Outputs:
 
 ## 10. Results
 
-> **Populate this section after running `python3 -m experiments.compare`.**  
-> Tables below are filled from `results/metrics.csv`.
+Filled from `results/metrics.csv` (3 seeds × 30 epochs).
 
 ### Classification (mean ± std)
 
 | Model | Test acc | Train acc | Test CE | F1 |
 |---|---|---|---|---|
-| Vanilla PC | *run experiment* | | | |
-| Storkey PC | *run experiment* | | | |
+| Vanilla PC | 0.9780 ± 0.0005 | 0.9900 ± 0.0002 | 0.0707 ± 0.0014 | 0.9779 ± 0.0005 |
+| Storkey PC | 0.8823 ± 0.0036 | 0.9563 ± 0.0006 | 0.4240 ± 0.0099 | 0.8807 ± 0.0034 |
 
 ### PC energy and reconstruction
 
@@ -251,9 +266,10 @@ Outputs:
 
 | Metric | Mean ± std |
 |---|---|
-| Hopfield energy | *run experiment* |
-| Retrieval cosine | *run experiment* |
-| Retrieval convergence steps | *run experiment* |
+| Retrieval cosine | 0.9845 ± 0.0046 |
+| W ‖W‖ | 9.6764 |
+| W deg_frac(0,1) | 0.0395 |
+| W zs3_var | 0.0189 |
 
 ### Plots
 
@@ -276,11 +292,12 @@ Outputs:
 
 After real runs, interpret differences along these axes:
 
-1. **Clean accuracy** — On clean MNIST, FabricPC-style Hopfield substitutions often show little gain; attractors matter most when inputs are corrupted.
+1. **Clean accuracy** — Storkey PC underperforms on clean MNIST (test 0.8823 vs Vanilla 0.9780) and shows clear overfitting (train 0.9563 vs test 0.8823). Attractors matter most when inputs are corrupted.
 2. **Noise / mask** — If Storkey test accuracy degrades more slowly as \(\sigma\) or mask fraction grows, that supports attractor denoising of the 128-d latent.
 3. **Energy** — Extra \(s E_{\mathrm{hop}}\) changes the inference landscape; compare \(\Delta E\) and final energy, not accuracy alone.
 4. **Cost** — Model B adds a \(128\times128\) memory, Hopfield energy grads, and Storkey updates; expect higher time per epoch.
 5. **Why they differ** — Vanilla PC fits hierarchical predictions only. Storkey PC also pulls latents toward stored attractors and updates \(W\) with a capacity-oriented local rule, which can stabilize representations under corruption while adding bias on clean data.
+6. **Retrieval vs generalization** — Hopfield retrieval works (cosine 0.9845, \(‖W‖=9.68\), eigen-stable after clipping to 1.0) but does not yet generalize to clean data; latent diagnostics are healthy (zs3_var 0.0189, deg_frac(0,1) 0.0395), so the gap is a representation/bias issue, not collapse.
 
 ---
 
@@ -289,19 +306,16 @@ After real runs, interpret differences along these axes:
 - Hopfield sits at 128-d only; width-homogeneous stacks (all-64) as in FabricPC demos are a different comparison.
 - Pixel reconstruction uses \(z_1 W_0^{\mathsf T}\) (linear transpose decode), not a dedicated generative decoder.
 - Fixed inference step count (20), not adaptive convergence.
-- CPU runs of full \(3\times20\) epochs are slow; use `--quick` for development.
+- CPU runs of full \(3\times30\) epochs are slow; use `--quick` for development.
 - Classical Storkey updates on every batch can accumulate scale in \(W\); monitor Hopfield energy.
 
 ---
 
 ## 13. Conclusions
 
-Fill after the multi-seed run. Expected qualitative pattern (hypothesis, not fabricated result): similar clean accuracy; Storkey advantage mainly under strong noise/masking; higher compute for Storkey.
+Diagnostics solved: spectral clipping to 1.0 stabilized \(W\) (\(‖W‖=9.68\), eigen range \([-1.26, 1.21]\), deg_frac(0,1) down to 0.0395) and latents are not collapsing (zs3_var 0.0189). Retrieval cosine is high (0.9845), so the associative memory works.
+
+Accuracy gap remains: Storkey PC test accuracy (0.8823) trails Vanilla PC (0.9780) on clean MNIST, with clear overfitting (train 0.9563 vs test 0.8823). Hopfield retrieval alone does not yet generalize to clean data; further work needed on strength scheduling and noise/mask regimes before claiming a robustness advantage.
 
 ---
 
-## 14. Citation-style references
-
-- Storkey, A. (1997). Increasing the capacity of a Hopfield network without sacrificing functionality. *ICANN*.
-- Rao & Ballard (1999). Predictive coding in the visual cortex. *Nature Neuroscience*.
-- FabricPC documentation and StorkeyHopfield node design (math reference only).
