@@ -1,4 +1,4 @@
-"""Compare Vanilla PC vs Storkey-Hopfield PC on MNIST.
+"""Compare Vanilla PC vs Storkey-Hopfield PC on Fashion-MNIST.
 
 Usage
 -----
@@ -31,7 +31,7 @@ if str(ROOT) not in sys.path:
 from src.data import (  # noqa: E402
     add_gaussian_noise,
     iterate_batches,
-    load_mnist,
+    load_fashion_mnist,
     one_hot,
 )
 from src.evaluation import (  # noqa: E402
@@ -83,12 +83,6 @@ def parse_args():
         type=float,
         default=1e-2,
         help="AdamW-style weight decay applied to the Storkey memory matrix W (default: 1e-2).",
-    )
-    p.add_argument(
-        "--storkey-replace-layer",
-        action="store_true",
-        help="StorkeyHopfield REPLACES the middle Linear layer (784→Linear(128)→StorkeyHopfield(128)→Linear(10)) "
-        "instead of being an extra node (784→Linear(256)→Linear(128)→StorkeyHopfield(128)→Linear(10)).",
     )
     p.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
     p.add_argument("--quick", action="store_true", help="Tiny subset for smoke tests")
@@ -183,16 +177,9 @@ def train_storkey(fns, layers, w_hop, strength, x_train, y_train, epochs, batch_
     return layers, w_hop, history
 
 
-def eval_model(model_type, params, x, y, predict_fn, batch_size, clamped_energy_fn=None, replace_layer=False):
+def eval_model(model_type, params, x, y, predict_fn, batch_size, clamped_energy_fn=None):
     return collect_predictions(
-        model_type,
-        params,
-        x,
-        y,
-        predict_fn,
-        batch_size,
-        clamped_energy_fn=clamped_energy_fn,
-        replace_layer=replace_layer,
+        model_type, params, x, y, predict_fn, batch_size, clamped_energy_fn=clamped_energy_fn,
     )
 
 
@@ -241,7 +228,7 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     v_etrace = np.asarray(energy_v(v_pack, x_test[: args.batch_size], y_batch))
 
     # --- Storkey ---
-    s_params = init_storkey_params(k_s, strength=args.hopfield_strength, replace_layer=args.storkey_replace_layer)
+    s_params = init_storkey_params(k_s, strength=args.hopfield_strength)
     strength = s_params["strength"]
     t0 = time.perf_counter()
     s_layers, w_hop, s_hist = train_storkey(
@@ -260,10 +247,6 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     s_train_time = time.perf_counter() - t0
     s_pack = pack_storkey(s_layers, w_hop, strength)
 
-    # --- Post-training diagnostic: full W spectrum --------------------------
-    _EPS = 1e-6
-    eigvals = np.asarray(jnp.linalg.eigvalsh(w_hop))
-    degenerate = eigvals[(eigvals > _EPS) & (eigvals < 1.0 - _EPS)]
     def pred_s(params, xb):
         return fns["predict_storkey"](
             params["layers"], params["hopfield"]["w"], params["strength"], xb
@@ -277,7 +260,6 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     t0 = time.perf_counter()
     s_test_m = eval_model(
         "storkey", s_pack, x_test, y_test, pred_s, args.batch_size, energy_s,
-        replace_layer=args.storkey_replace_layer,
     )
     s_train_m = {
         "accuracy": s_hist["train_acc"][-1],
@@ -306,7 +288,6 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     # Hopfield retrieval metrics
     retr = hopfield_retrieval_metrics(
         s_pack, x_test, n_samples=256 if args.quick else 512, key=jax.random.PRNGKey(seed + 99),
-        replace_layer=args.storkey_replace_layer,
     )
 
     # Robustness
@@ -314,7 +295,6 @@ def run_seed(args, seed, x_train, y_train, x_test, y_test, fns) -> Dict[str, Any
     v_rob = robustness_eval("vanilla", v_pack, x_test, y_test, pred_v, rob_key, batch_size=args.batch_size)
     s_rob = robustness_eval(
         "storkey", s_pack, x_test, y_test, pred_s, rob_key, batch_size=args.batch_size,
-        replace_layer=args.storkey_replace_layer,
     )
 
     # Reconstruction panel (noise σ=0.5)
@@ -451,7 +431,7 @@ def main():
     print("Architecture A:", architecture_description("vanilla"))
     print("Architecture B:", architecture_description("storkey"))
 
-    data = load_mnist()
+    data = load_fashion_mnist()
     if args.quick:
         x_train, y_train, x_test, y_test = _subset(data, 1000, 500)
         args.epochs = min(args.epochs, 2)
@@ -463,8 +443,7 @@ def main():
         f"Config: epochs={args.epochs} batch={args.batch_size} "
         f"infer_steps={args.infer_steps} eta_infer={args.eta_infer} "
         f"hopfield_s={args.hopfield_strength} storkey_lr={args.storkey_lr} "
-        f"w_weight_decay={args.w_weight_decay} replace_layer={args.storkey_replace_layer} "
-        f"seeds={args.seeds}"
+        f"w_weight_decay={args.w_weight_decay} seeds={args.seeds}"
     )
 
     fns = build_jitted(
@@ -474,7 +453,6 @@ def main():
         lr=args.lr,
         weight_decay=args.weight_decay,
         w_weight_decay=args.w_weight_decay,
-        replace_layer=args.storkey_replace_layer,
     )
 
     seed_results = []
@@ -520,8 +498,8 @@ def main():
     with (out_dir / "hyperparameters.json").open("w") as f:
         json.dump(
             {
-                "dataset": "MNIST",
-                "dims": "784→256→128→10 (+ StorkeyHopfield(128) for model B)",
+                "dataset": "Fashion-MNIST",
+                "dims": "784→128→10 (Storkey: 784→Linear(128)→StorkeyHopfield(128)→Linear(10))",
                 "activation_hidden": "sigmoid (Linear); tanh (Hopfield)",
                 "optimizer": "AdamW",
                 "lr": args.lr,

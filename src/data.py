@@ -1,4 +1,4 @@
-"""MNIST loading, batching, and corruption utilities."""
+"""Fashion-MNIST loading, batching, and corruption utilities."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from torchvision import datasets
 
 
 @dataclass(frozen=True)
-class MnistArrays:
+class FashionMnistArrays:
     x_train: jnp.ndarray
     y_train: jnp.ndarray
     x_test: jnp.ndarray
@@ -26,17 +26,17 @@ def _to_flat_float(images: np.ndarray) -> np.ndarray:
     return arr.reshape(arr.shape[0], -1)
 
 
-def load_mnist(root: Optional[str] = None) -> MnistArrays:
-    """Load MNIST via torchvision and return JAX arrays."""
+def load_fashion_mnist(root: Optional[str] = None) -> FashionMnistArrays:
+    """Load Fashion-MNIST via torchvision and return JAX arrays."""
     data_root = root or str(Path(__file__).resolve().parents[1] / "data")
-    train = datasets.MNIST(data_root, train=True, download=True)
-    test = datasets.MNIST(data_root, train=False, download=True)
+    train = datasets.FashionMNIST(data_root, train=True, download=True)
+    test = datasets.FashionMNIST(data_root, train=False, download=True)
 
     x_train = jnp.asarray(_to_flat_float(train.data.numpy()))
     y_train = jnp.asarray(train.targets.numpy().astype(np.int32))
     x_test = jnp.asarray(_to_flat_float(test.data.numpy()))
     y_test = jnp.asarray(test.targets.numpy().astype(np.int32))
-    return MnistArrays(x_train, y_train, x_test, y_test)
+    return FashionMnistArrays(x_train, y_train, x_test, y_test)
 
 
 def one_hot(labels: jnp.ndarray, num_classes: int = 10) -> jnp.ndarray:

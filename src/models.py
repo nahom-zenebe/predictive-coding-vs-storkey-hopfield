@@ -1,21 +1,12 @@
 """Network parameter initialization for Vanilla PC and Storkey-Hopfield PC.
 
-Architectures (both supervised classifiers on MNIST):
+Architectures (both supervised classifiers on Fashion-MNIST):
 
   Vanilla PC
     pixels(784) → Linear(256, σ) → Linear(128, σ) → Linear(10, softmax)
 
   Storkey-Hopfield PC
-    pixels(784) → Linear(256, σ) → Linear(128, σ)
-                → StorkeyHopfield(128) → Linear(10, softmax)
-
-Design decision
----------------
-Storkey Hopfield memory is *width-preserving* (square W ∈ R^{D×D}). It cannot
-perform the 784→256 or 256→128 projections, so those remain Linear layers.
-The Hopfield node is inserted *after* the 128-d representation as an
-associative memory on that latent manifold — it does not replace a Linear
-layer, it augments the hierarchy with attractor dynamics and Storkey updates.
+    pixels(784) → Linear(128) → StorkeyHopfield(128) → Linear(10, softmax)
 """
 
 from __future__ import annotations
@@ -73,48 +64,19 @@ def init_storkey_params(
     dims: LayerDims = VANILLA_DIMS,
     hopfield_dim: int = STORKEY_HIDDEN,
     strength: float = HOPFIELD_STRENGTH,
-    replace_layer: bool = False,
 ) -> Dict[str, Any]:
     """Initialize Linear projections + square Storkey memory at hopfield_dim.
 
-    Layer layout (indices into params['layers']):
-
-    Default (augment — Hopfield is an EXTRA node):
-      0: Linear 784 → 256
-      1: Linear 256 → 128
-      2: Linear 128 → 10   (classifier; Hopfield sits between layer 1 and 2)
-    Plus params['hopfield']['w']: (128, 128) Storkey matrix.
-
-    replace_layer=True (Hopfield REPLACES the middle Linear):
+    Layer layout:
       0: Linear 784 → 128
       1: Linear 128 → 10   (classifier; Hopfield sits between layer 0 and 1)
     Plus params['hopfield']['w']: (128, 128) Storkey matrix.
     """
-    if replace_layer:
-        # 784 → Linear(hopfield_dim) → StorkeyHopfield(hopfield_dim) → Linear(dims[3])
-        # layers[0] projects to hopfield_dim (not dims[1]); layers[1] is classifier
-        if hopfield_dim != dims[-2]:
-            raise ValueError(
-                f"With replace_layer=True, hopfield_dim ({hopfield_dim}) must match "
-                f"last hidden width {dims[-2]} ({dims[-2]})"
-            )
-        k1, k2, k_h = jax.random.split(key, 3)
-        layers = [
-            init_linear(k1, dims[0], hopfield_dim),   # 784 → 128
-            init_linear(k2, hopfield_dim, dims[3]),   # 128 → 10
-        ]
-    else:
-        if dims[-2] != hopfield_dim:
-            raise ValueError(
-                f"Hopfield dim {hopfield_dim} must match last hidden width {dims[-2]}"
-            )
-        k1, k2, k3, k_h = jax.random.split(key, 4)
-        layers = [
-            init_linear(k1, dims[0], dims[1]),
-            init_linear(k2, dims[1], dims[2]),
-            init_linear(k3, dims[2], dims[3]),
-        ]
-    # Xavier on square W, then symmetrize
+    k1, k2, k_h = jax.random.split(key, 3)
+    layers = [
+        init_linear(k1, dims[0], hopfield_dim),   # 784 → 128
+        init_linear(k2, hopfield_dim, dims[-1]),  # 128 → 10
+    ]
     w_h = xavier_uniform(k_h, hopfield_dim, hopfield_dim)
     w_h = 0.5 * (w_h + w_h.T)
     return {
@@ -123,7 +85,6 @@ def init_storkey_params(
         "hopfield": {"w": w_h},
         "strength": jnp.asarray(strength, dtype=jnp.float32),
         "dims": dims,
-        "replace_layer": replace_layer,
     }
 
 
@@ -151,12 +112,7 @@ def num_linear_params(params: Dict[str, Any]) -> int:
 
 def architecture_description(model_type: str) -> str:
     if model_type == "vanilla":
-        return (
-            "pixels(784) → Linear(256, σ) → Linear(128, σ) → Linear(10, softmax+CE)"
-        )
+        return "pixels(784) → Linear(256, σ) → Linear(128, σ) → Linear(10, softmax+CE)"
     if model_type == "storkey":
-        return (
-            "pixels(784) → Linear(256, σ) → Linear(128, σ) "
-            "→ StorkeyHopfield(128, tanh, s=2) → Linear(10, softmax+CE)"
-        )
+        return "pixels(784) → Linear(128) → StorkeyHopfield(128, tanh, s=2) → Linear(10, softmax+CE)"
     raise ValueError(f"Unknown model type: {model_type}")

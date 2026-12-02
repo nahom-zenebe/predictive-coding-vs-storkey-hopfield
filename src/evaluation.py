@@ -387,7 +387,7 @@ def plot_reconstructions(
             axes[r, c].axis("off")
             if c == 0:
                 axes[r, c].set_ylabel(label, fontsize=8)
-    fig.suptitle("Original / Corrupted / Reconstructed MNIST", fontsize=12)
+    fig.suptitle("Original / Corrupted / Reconstructed Fashion-MNIST", fontsize=12)
     fig.tight_layout()
     fig.savefig(out_dir / "08_reconstructions.png", dpi=160)
     plt.close(fig)
