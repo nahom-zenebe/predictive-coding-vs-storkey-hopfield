@@ -164,17 +164,16 @@ python3 -m experiments.compare --quick
 
 | Model | Test acc | Train acc | Test CE | F1 |
 |---|---|---|---|---|
-| Vanilla PC | 0.9780 ± 0.0005 | 0.9900 ± 0.0002 | 0.0707 ± 0.0014 | 0.9779 ± 0.0005 |
-| Storkey PC | 0.8823 ± 0.0036 | 0.9563 ± 0.0006 | 0.4240 ± 0.0099 | 0.8807 ± 0.0034 |
+| Vanilla PC | 0.8762 ± 0.0040 | 0.9039 ± 0.0003 | 0.3403 ± 0.0047 | 0.8768 ± 0.0034 |
+| Storkey PC | 0.8770 ± 0.0009 | 0.9167 ± 0.0006 | 0.3461 ± 0.0008 | 0.8765 ± 0.0007 |
 
 ### Hopfield diagnostics
 
 | Metric | Mean ± std |
 |---|---|
-| Retrieval cosine | 0.9845 ± 0.0046 |
-| ‖W‖ | 9.6764 |
-| deg_frac(0,1) | 0.0395 |
-| zs3_var | 0.0189 |
+| Retrieval cosine | 0.9420 ± 0.0004 |
+| Energy reduction | 0.0437 ± 0.0012 |
+| Recon MSE | 0.1390 ± 0.0020 |
 
 ### Robustness tested on
 - Clean images
@@ -200,11 +199,11 @@ python3 -m experiments.compare --quick
 
 ## Interpretation
 
-- **Clean accuracy** — Storkey PC (0.8823) trails Vanilla PC (0.9780) and overfits (train 0.9563 vs test 0.8823). Attractors help most on corrupted inputs.
+- **Clean accuracy** — Storkey PC (0.8770) and Vanilla PC (0.8762) are now essentially tied on test accuracy. Storkey trains higher (0.9167 vs 0.9039), suggesting the Hopfield layer adds representational capacity without hurting generalisation at this scale.
+- **Energy reduction** — Storkey reduces inference energy ~4.6× more than Vanilla (0.0437 vs 0.0094), showing the Hopfield term actively reshapes the inference landscape.
+- **Retrieval** — cosine similarity of 0.9420 confirms the Hopfield memory is storing and retrieving latent patterns reliably.
 - **Noise/mask** — if Storkey degrades more slowly as noise or mask fraction grows, that supports attractor denoising of the 128-d latent.
-- **Energy** — the extra `s·E_hop` term reshapes the inference landscape; compare `ΔE` and final energy, not accuracy alone.
-- **Compute** — Model B adds a 128×128 memory, Hopfield energy grads, and Storkey updates; expect higher time per epoch.
-- **Retrieval vs generalization** — retrieval works (cosine 0.9845, ‖W‖=9.68, eigen-stable after clipping), but the accuracy gap is a representation/bias issue, not weight collapse.
+- **Compute** — Storkey adds ~6s/epoch overhead (eigendecomposition + Storkey update on 128×128 W).
 
 ---
 

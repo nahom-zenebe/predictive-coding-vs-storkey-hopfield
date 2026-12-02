@@ -36,7 +36,6 @@ def collect_predictions(
     batch_size: int = 200,
     *,
     clamped_energy_fn=None,
-    replace_layer: bool = False,
 ) -> Dict[str, Any]:
     """Run batched evaluation; return arrays and PC energy statistics.
 
@@ -59,7 +58,7 @@ def collect_predictions(
     process = psutil.Process()
     peak_rss = process.memory_info().rss
 
-    h_idx = 2 if replace_layer else 3
+    h_idx = 2  # zs = (x, z1, z_h, z_out)
 
     for xb, yb in iterate_batches(x, y, batch_size, shuffle=False):
         y_oh = one_hot(yb)
@@ -138,23 +137,14 @@ def hopfield_retrieval_metrics(
     n_samples: int = 512,
     key: jax.Array,
     steps: int = 20,
-    replace_layer: bool = False,
 ) -> Dict[str, float]:
     """Associative retrieval metrics specific to the Storkey model."""
     w = prepare_weights(params["hopfield"]["w"])
     strength = float(params["strength"])
     idx = jax.random.choice(key, x.shape[0], shape=(min(n_samples, x.shape[0]),), replace=False)
     probes = x[idx]
-    # Project pixels into Hopfield space via Linear layers (no PC loop)
-    z1 = jax.nn.sigmoid(probes @ params["layers"][0]["w"] + params["layers"][0]["b"])
-    if replace_layer:
-        # 784 → Linear(128) → StorkeyHopfield(128) → Linear(10)
-        # layers[1] is the classifier (128→10), skip it; use z1 (128-d) directly
-        z_hop = z1
-    else:
-        # 784 → Linear(256) → Linear(128) → StorkeyHopfield(128) → Linear(10)
-        z2 = jax.nn.sigmoid(z1 @ params["layers"][1]["w"] + params["layers"][1]["b"])
-        z_hop = z2
+    # 784 → Linear(128) → StorkeyHopfield(128): project to 128-d then retrieve
+    z_hop = jax.nn.sigmoid(probes @ params["layers"][0]["w"] + params["layers"][0]["b"])
     retrieved, e_trace = retrieve(z_hop, w, strength=strength, steps=steps)
     cos = float(retrieval_cosine(z_hop, retrieved))
     # Convergence: first step where |ΔE| < 1e-4
@@ -180,7 +170,6 @@ def robustness_eval(
     noise_levels: Sequence[float] = (0.0, 0.1, 0.3, 0.5, 1.0),
     mask_levels: Sequence[float] = (0.0, 0.1, 0.3, 0.5),
     batch_size: int = 200,
-    replace_layer: bool = False,
 ) -> Dict[str, Dict[float, Dict[str, float]]]:
     """Accuracy + reconstruction MSE under Gaussian noise and pixel masking."""
     results: Dict[str, Dict[float, Dict[str, float]]] = {"noise": {}, "mask": {}}
@@ -188,10 +177,7 @@ def robustness_eval(
 
     for i, std in enumerate(noise_levels):
         x_c = add_gaussian_noise(x_test, std, keys[i])
-        m = collect_predictions(
-            model_type, params, x_c, y_test, predict_fn, batch_size,
-            replace_layer=replace_layer,
-        )
+        m = collect_predictions(model_type, params, x_c, y_test, predict_fn, batch_size)
         results["noise"][float(std)] = {
             "accuracy": m["accuracy"],
             "reconstruction_mse": m["reconstruction_mse"],
@@ -200,10 +186,7 @@ def robustness_eval(
 
     for j, frac in enumerate(mask_levels):
         x_c = mask_pixels(x_test, frac, keys[len(noise_levels) + j])
-        m = collect_predictions(
-            model_type, params, x_c, y_test, predict_fn, batch_size,
-            replace_layer=replace_layer,
-        )
+        m = collect_predictions(model_type, params, x_c, y_test, predict_fn, batch_size)
         results["mask"][float(frac)] = {
             "accuracy": m["accuracy"],
             "reconstruction_mse": m["reconstruction_mse"],
@@ -262,13 +245,12 @@ def plot_architecture_diagrams(out_dir: Path) -> None:
     ]
     storkey_boxes = [
         ("pixels\n784", "#DCE6F2"),
-        ("Linear\n256 σ", "#A8C5E2"),
         ("Linear\n128 σ", "#A8C5E2"),
         ("Storkey\n128 tanh", "#E8A0A0"),
         ("Linear\n10 softmax", "#7BA3C9"),
     ]
     _draw(axes[0], vanilla_boxes, "Model A — Vanilla Predictive Coding")
-    _draw(axes[1], storkey_boxes, "Model B — Storkey-Hopfield Predictive Coding", hopfield_idx=3)
+    _draw(axes[1], storkey_boxes, "Model B — Storkey-Hopfield Predictive Coding", hopfield_idx=2)
     fig.tight_layout()
     fig.savefig(out_dir / "01_architecture_diagrams.png", dpi=160, bbox_inches="tight")
     plt.close(fig)

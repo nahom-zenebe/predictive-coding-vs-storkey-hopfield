@@ -1,6 +1,6 @@
 {
   "dataset": "Fashion-MNIST",
-  "dims": "784\u2192256\u2192128\u219210 (+ StorkeyHopfield(128) for model B)",
+  "dims": "784\u2192128\u219210 (Storkey: 784\u2192Linear(128)\u2192StorkeyHopfield(128)\u2192Linear(10))",
   "activation_hidden": "sigmoid (Linear); tanh (Hopfield)",
   "optimizer": "AdamW",
   "lr": 0.001,
