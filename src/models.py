@@ -88,28 +88,6 @@ def init_storkey_params(
     }
 
 
-def linear_params_only(params: Dict[str, Any]) -> List[Dict[str, jnp.ndarray]]:
-    """Return the Optax-trainable Linear parameter list (excludes Hopfield W)."""
-    return params["layers"]
-
-
-def tree_replace_layers(
-    params: Dict[str, Any],
-    layers: List[Dict[str, jnp.ndarray]],
-) -> Dict[str, Any]:
-    """Return a copy of params with updated Linear layers."""
-    out = dict(params)
-    out["layers"] = layers
-    return out
-
-
-def num_linear_params(params: Dict[str, Any]) -> int:
-    total = 0
-    for layer in params["layers"]:
-        total += int(layer["w"].size) + int(layer["b"].size)
-    return total
-
-
 def architecture_description(model_type: str) -> str:
     if model_type == "vanilla":
         return "pixels(784) → Linear(256, σ) → Linear(128, σ) → Linear(10, softmax+CE)"

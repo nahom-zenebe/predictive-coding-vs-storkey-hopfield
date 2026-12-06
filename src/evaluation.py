@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -58,8 +58,6 @@ def collect_predictions(
     process = psutil.Process()
     peak_rss = process.memory_info().rss
 
-    h_idx = 2  # zs = (x, z1, z_h, z_out)
-
     for xb, yb in iterate_batches(x, y, batch_size, shuffle=False):
         y_oh = one_hot(yb)
         t0 = time.perf_counter()
@@ -96,7 +94,7 @@ def collect_predictions(
         if model_type == "storkey":
             w = params["hopfield"]["w"]
             s = float(params["strength"])
-            hop_energies.append(float(jnp.mean(hopfield_energy(zs[h_idx], w) * s)))
+            hop_energies.append(float(jnp.mean(hopfield_energy(zs[2], w) * s)))
 
     y_true = np.asarray(y)
     y_pred = np.concatenate(all_preds)
